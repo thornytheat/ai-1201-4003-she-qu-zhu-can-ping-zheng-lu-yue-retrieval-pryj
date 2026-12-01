@@ -15,12 +15,13 @@ def finalize(query, ordering, source, frame, explanations, denials):
                    exclusions=denials,retrieval=explanations, ordering=ordering.meal_summary,
                    reason=ordering.cause,source_quarantine_count=len(source.feed_notices))
     handoff['notes'] = query.voucher_notices
+    handoff['operation_confirmations'] = tuple(frame.data.get('operation_verdicts', ()))
     return serialized(assignment) | operational | handoff,assignment.anchor
 
 
-def receipt_identity(raw, query, service_revision):
+def receipt_identity(raw, query, service_revision, operation_identity=''):
     audience = query.actor.key,tuple(sorted(query.actor.roles)),query.actor.operator
-    return fingerprint([audience,service_revision.cursor,query.at,raw])
+    return fingerprint([audience,service_revision.cursor,query.at,raw,operation_identity])
 
 
 def audit_receipt(payload):

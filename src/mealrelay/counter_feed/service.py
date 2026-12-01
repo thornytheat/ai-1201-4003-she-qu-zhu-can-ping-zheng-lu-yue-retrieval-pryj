@@ -7,7 +7,7 @@ def assemble(current, change, effective=None):
     patch = object_value(change, 'publication patch')
     if not patch:
         raise InputError('publication cannot be empty')
-    supported = {'records','changes','config','rules','holds','signals','exposures','campaigns'}
+    supported = {'records','changes','config','rules','holds','signals','exposures','campaigns','confirmations'}
     if set(patch) - supported:
         raise InputError('unknown publication fields')
     options = patch_options(current, patch)

@@ -2,8 +2,11 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 import json
+import time
 
-from .domain import MealShiftView, InputError, RevisionConflict, CounterRevision, canonical, fingerprint, integer
+from .domain import (MealShiftView, InputError, RevisionConflict, CounterRevision,
+                     canonical, fingerprint, integer, CounterListing, live)
+from .operations.contracts import menu_digest
 
 
 class CanteenJournal:
@@ -24,7 +27,13 @@ class CanteenJournal:
                     PRIMARY KEY(token,viewer));
                 CREATE TABLE IF NOT EXISTS topics(viewer TEXT, dialog TEXT, revision INTEGER, permissions TEXT,
                     message INTEGER, subject TEXT, PRIMARY KEY(viewer,dialog));
+                CREATE TABLE IF NOT EXISTS rollback_requests(request_key TEXT PRIMARY KEY, request_at INTEGER NOT NULL,
+                    cursor INTEGER NOT NULL, generation INTEGER NOT NULL, digest TEXT NOT NULL,
+                    response TEXT NOT NULL, created_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS operational_events(event_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+                    stall TEXT NOT NULL, at INTEGER NOT NULL, payload TEXT NOT NULL, ingested_at INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS time_order ON notices(opened,revision);
+                CREATE INDEX IF NOT EXISTS op_events_time ON operational_events(at);
             ''')
 
     @contextmanager
@@ -93,6 +102,133 @@ class CanteenJournal:
             digest, data = self.document(db,target)
             db.execute("INSERT INTO notices VALUES (?,?,?,'restore')",(update,at,target))
             return MealShiftView(CounterRevision(update,target,digest),data)
+
+    @staticmethod
+    def _insert_operational(db, event, moment):
+        payload = canonical(event)
+        existing = db.execute('SELECT payload FROM operational_events WHERE event_id=?',
+                              (event['id'],)).fetchone()
+        if existing is not None:
+            if canonical(json.loads(existing[0])) != payload:
+                raise InputError(f"confirmation {event['id']} was already recorded with different content")
+            return 'duplicate'
+        db.execute('INSERT INTO operational_events VALUES (?,?,?,?,?,?)',
+                   (event['id'], event['kind'], event['stall'], int(event['at']), payload, moment))
+        return 'inserted'
+
+    def add_operational_events(self, events, ingested_at=None):
+        moment = int(ingested_at if ingested_at is not None else time.time())
+        summary = {'recorded': 0, 'duplicates': 0}
+        with self.session(write=True) as db:
+            for event in events:
+                outcome = self._insert_operational(db, event, moment)
+                summary['duplicates' if outcome == 'duplicate' else 'recorded'] += 1
+        summary['total'] = self.count_operational_events()
+        return summary
+
+    def count_operational_events(self):
+        with self.connect() as db:
+            return db.execute('SELECT COUNT(*) FROM operational_events').fetchone()[0]
+
+    def operational_conflict(self, events):
+        """Return the first confirmation id already stored with other content."""
+        with self.connect() as db:
+            for event in events:
+                row = db.execute('SELECT payload FROM operational_events WHERE event_id=?',
+                                 (event['id'],)).fetchone()
+                if row is not None and canonical(json.loads(row[0])) != canonical(event):
+                    return event['id']
+        return None
+
+    def operational_events(self, as_of=None):
+        with self.session() as db:
+            if as_of is None:
+                rows = db.execute('SELECT payload FROM operational_events ORDER BY at ASC, rowid ASC').fetchall()
+            else:
+                rows = db.execute('SELECT payload FROM operational_events WHERE at<=? '
+                                  'ORDER BY at ASC, rowid ASC', (int(as_of),)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def find_verified_card(self, stall, digest, at):
+        """Find a live card in any published edition whose menu matches digest."""
+        with self.session() as db:
+            return self._find_verified_card_on(db, stall, digest, at)
+
+    @staticmethod
+    def _find_verified_card_on(db, stall, digest, at):
+        rows = db.execute("SELECT view_id, contents FROM attributes WHERE name='records' ORDER BY view_id DESC").fetchall()
+        for view_id, body in rows:
+            try:
+                cards = json.loads(body)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(cards, list):
+                continue
+            for row in cards:
+                if not isinstance(row, dict) or str(row.get('id', '')).strip() != stall:
+                    continue
+                try:
+                    card = CounterListing.parse(row)
+                except InputError:
+                    continue
+                if menu_digest(card) == digest and live(card, int(at)):
+                    found = dict(row)
+                    found['_edition'] = view_id
+                    return found
+        return None
+
+    def rollback_request(self, request_key, expected, at, target, confirmations=(), ingested_at=None):
+        """Idempotent rollback entry.
+
+        A retry with the same ``request_key`` returns the originally stored
+        receipt and writes neither a notice nor confirmation rows.  New
+        confirmations carried by the request are persisted in the same write
+        transaction as the restore.
+        """
+        from .operations.service import evaluate_confirmations
+
+        integer(expected, 'expected release number')
+        integer(at, 'release timestamp')
+        integer(target, 'source revision', 1)
+        moment = int(ingested_at if ingested_at is not None else at)
+        with self.session(write=True) as db:
+            cached = db.execute('SELECT response FROM rollback_requests WHERE request_key=?',
+                                (request_key,)).fetchone()
+            if cached is not None:
+                return json.loads(cached[0]), True
+
+            previous = self.head(db)
+            cursor = previous[0] if previous else 0
+            if cursor != expected:
+                raise RevisionConflict(f'expected cursor {expected}, current {cursor}')
+            if previous and at < previous[1]:
+                raise InputError('new publication precedes current activation')
+            update = cursor + 1
+            if target >= update:
+                raise InputError('cannot select a future snapshot')
+            digest, data = self.document(db, target)
+
+            for event in confirmations:
+                self._insert_operational(db, event, moment)
+
+            db.execute("INSERT INTO notices VALUES (?,?,?,'restore')", (update, at, target))
+            events = [json.loads(row[0]) for row in db.execute(
+                'SELECT payload FROM operational_events ORDER BY at ASC, rowid ASC')]
+            projected, denials, verdicts, identity, _active = evaluate_confirmations(
+                data, events, at,
+                card_resolver=lambda stall, binding, point: self._find_verified_card_on(db, stall, binding, point))
+            response = {
+                'cursor': update,
+                'generation': target,
+                'digest': digest,
+                'operation_identity': identity,
+                'confirmations': list(verdicts),
+                'operation_denials': denials,
+            }
+            encoded = canonical(response)
+            db.execute('INSERT INTO rollback_requests VALUES (?,?,?,?,?,?,?)',
+                       (request_key, at, update, target, digest, encoded, moment))
+            return response, False
 
     def frame(self, as_of):
         with self.session() as db:

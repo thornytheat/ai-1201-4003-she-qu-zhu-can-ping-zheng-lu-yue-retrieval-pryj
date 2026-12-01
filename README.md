@@ -30,4 +30,7 @@ Compose 使用固定时钟的演示档案，端口只绑定本机。演示请求
 
 `cli seed` 写入初始示例，`cli publish FILE` 发布增量，`cli versions` 查看切换历史。
 `cli lunch FILE` 执行在线决策，`cli inspect FILE` 查看分模块证据，`cli rollback FILE` 恢复历史快照。
+`cli confirm FILE` 登记停售/复供确认，`cli confirmations` 查看运营确认台账。
+回滚请求可带 `idempotency_key` 与 `confirmations`：同一回退请求重试返回原回执且不新增发布记录；
+已确认停售的档口不会随回退复出，换菜复供按菜单内容绑定判定是否继续供餐，详见 [请求与发布契约](docs/SPEC.md)。
 `FILE` 支持 `-` 作为标准输入。CLI 命令通过 `PYTHONPATH=src python3 -m mealrelay.cli` 调用。

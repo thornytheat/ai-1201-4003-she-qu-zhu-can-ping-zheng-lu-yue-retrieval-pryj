@@ -42,8 +42,10 @@ class Console:
         seed.add_argument('--sample',default=SAMPLE)
         seed.set_defaults(action=self.seed)
         self.commands.add_parser('versions').set_defaults(action=self.timeline)
+        self.commands.add_parser('confirmations').set_defaults(action=self.confirmations)
         for command,target,audience in [('lunch','decide',True),('batch','batch',True),
-                                        ('inspect','diagnostics',True),('publish','publish',False),('rollback','rollback',False)]:
+                                        ('inspect','diagnostics',True),('publish','publish',False),
+                                        ('rollback','rollback',False),('confirm','confirm',False)]:
             subcommand = self.commands.add_parser(command)
             subcommand.add_argument('input',help='path to JSON or - for stdin')
             subcommand.set_defaults(action=self.execute,target=target,use_actor=audience)
@@ -59,6 +61,12 @@ class Console:
     @staticmethod
     def timeline(argv):
         return LunchDesk(argv.db).store.timeline()
+
+    @staticmethod
+    def confirmations(argv):
+        desk = LunchDesk(argv.db)
+        return {'confirmations': desk.store.operational_events(),
+                'versions': desk.store.timeline()}
 
     @staticmethod
     def execute(argv):
@@ -79,7 +87,7 @@ class Console:
             json.dump({'error':str(error)},sys.stderr,ensure_ascii=False)
             print(file=sys.stderr)
             return 2
-        json.dump(output,sys.stdout,indent=2,ensure_ascii=False,allow_nan=False)
+        json.dump(output,sys.stdout,indent=2,ensure_ascii=False,allow_nan=False,sort_keys=True)
         print()
         return 0
 
